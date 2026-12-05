@@ -57,7 +57,7 @@ func TestRetainedProxyTCPAndUDP(t *testing.T) {
 			outbound := `"uuid":"00000000-0000-4000-8000-000000000001","packet_encoding":""`
 			if kind == "ssplus" {
 				protocol = "ssplus"
-				common := `"method":"aes-256-gcm","protocol":"auth_sha1_v4","iv_key":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="`
+				common := `"method":"aes-256-gcm","iv_key":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="`
 				inbound = common + `,"users":[{"user_id":1,"key":"AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE="}]`
 				outbound = common + `,"user_id":1,"key":"AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE="`
 			} else if kind == "vless-xudp" {
