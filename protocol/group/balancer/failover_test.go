@@ -92,6 +92,10 @@ func eventually(t *testing.T, condition func() bool) {
 // Real monitoring workers, HTTP probes and connection manager, with controllable
 // local dialers. No Internet/server credentials or ten-minute timer is required.
 func newFailoverFixture(t *testing.T, intervals ...time.Duration) (context.Context, *monitoring.OutboundMonitoring, []*testNode, *Balancer, *Balancer) {
+	return newStrategyFixture(t, StrategyLowestDelay, intervals...)
+}
+
+func newStrategyFixture(t *testing.T, parentStrategy string, intervals ...time.Duration) (context.Context, *monitoring.OutboundMonitoring, []*testNode, *Balancer, *Balancer) {
 	t.Helper()
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(204) }))
 	t.Cleanup(server.Close)
@@ -123,7 +127,11 @@ func newFailoverFixture(t *testing.T, intervals ...time.Duration) (context.Conte
 		manager.items = append(manager.items, node)
 	}
 	makeGroup := func(tag string, members []string) *Balancer {
-		o, err := NewLoadBalance(ctx, nil, logger, tag, option.BalancerOutboundOptions{Strategy: StrategyLowestDelay, Outbounds: members})
+		strategy := StrategyLowestDelay
+		if tag == "auto" {
+			strategy = parentStrategy
+		}
+		o, err := NewLoadBalance(ctx, nil, logger, tag, option.BalancerOutboundOptions{Strategy: strategy, Outbounds: members})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -132,7 +140,11 @@ func newFailoverFixture(t *testing.T, intervals ...time.Duration) (context.Conte
 		return b
 	}
 	child := makeGroup("region", []string{"slow", "fast"})
-	parent := makeGroup("auto", []string{"middle", "region"})
+	parentMembers := []string{"middle", "region"}
+	if parentStrategy == StrategyFailover {
+		parentMembers = []string{"region", "middle"}
+	}
+	parent := makeGroup("auto", parentMembers)
 	if err := m.Start(adapter.StartStateInitialize); err != nil {
 		t.Fatal(err)
 	}

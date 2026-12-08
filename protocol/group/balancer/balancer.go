@@ -31,6 +31,7 @@ const (
 	StrategyConsistentHashing = "consistent-hashing"
 	StrategyStickySessions    = "sticky-sessions"
 	StrategyLowestDelay       = "lowest-delay"
+	StrategyFailover          = "failover"
 )
 
 type Balancer struct {
@@ -96,6 +97,11 @@ func (s *Balancer) Start() error {
 		s.strategyFn = NewStickySession(outbounds, s.options)
 	case StrategyLowestDelay:
 		s.strategyFn = NewLowestDelay(outbounds, s.options)
+	case StrategyFailover:
+		if s.monitor == nil {
+			return E.New("outbound monitoring unavailable")
+		}
+		s.strategyFn = NewFailover(outbounds, s.monitor.FailoverStatus)
 	default:
 		return E.New("unknown load balance strategy: ", s.options.Strategy)
 	}
@@ -120,7 +126,11 @@ func (s *Balancer) PostStart() error {
 }
 
 func (s *Balancer) updateOutbounds() {
-	if s.strategyFn.UpdateOutboundsInfo(s.monitor.OutboundsHistory(s.Tag())) {
+	var history map[string]*adapter.URLTestHistory
+	if s.options.Strategy != StrategyFailover {
+		history = s.monitor.OutboundsHistory(s.Tag())
+	}
+	if s.strategyFn.UpdateOutboundsInfo(history) {
 		s.interruptGroup.Interrupt(s.interruptExternalConnections)
 	}
 	// A parent's delay follows this group's current selection. Publish only
@@ -168,7 +178,7 @@ func (s *Balancer) All() []string {
 }
 
 func (s *Balancer) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
-	ctx = withDialRetryBudget(ctx)
+	ctx = withDialRetryBudget(ctx, s.options.Strategy == StrategyFailover)
 	s.monitor.Touch()
 	metadata := adapter.ContextFrom(ctx)
 	if metadata == nil {
@@ -183,29 +193,31 @@ func (s *Balancer) DialContext(ctx context.Context, network string, destination 
 	}
 
 	conn, err := outbound.DialContext(ctx, network, destination)
+	selected := outbound
 	if err == nil {
 		return s.interruptGroup.NewConn(conn, interrupt.IsExternalConnectionFromContext(ctx)), nil
 	}
 	s.logger.ErrorContext(ctx, err)
-	if ctx.Err() == nil {
+	for ctx.Err() == nil {
 		s.monitor.InvalidateTest(outbound.Tag())
-		if next := s.retryOutbound(ctx, outbound, network); next != nil {
-			metadata.SetRealOutbound(next.Tag())
-			conn, err = next.DialContext(ctx, network, destination)
-			if err == nil {
-				return s.interruptGroup.NewConn(conn, interrupt.IsExternalConnectionFromContext(ctx)), nil
-			}
-			if ctx.Err() == nil {
-				s.monitor.InvalidateTest(next.Tag())
-			}
+		next := s.retryOutbound(ctx, outbound, network)
+		if next == nil {
+			break
 		}
+		metadata.SetRealOutbound(next.Tag())
+		conn, err = next.DialContext(ctx, network, destination)
+		if err == nil {
+			s.acceptRetry(network, selected, next)
+			return s.interruptGroup.NewConn(conn, interrupt.IsExternalConnectionFromContext(ctx)), nil
+		}
+		outbound = next
 	}
 
 	return nil, err
 }
 
 func (s *Balancer) ListenPacket(ctx context.Context, destination M.Socksaddr) (net.PacketConn, error) {
-	ctx = withDialRetryBudget(ctx)
+	ctx = withDialRetryBudget(ctx, s.options.Strategy == StrategyFailover)
 	s.monitor.Touch()
 	metadata := adapter.ContextFrom(ctx)
 	if metadata == nil {
@@ -220,22 +232,24 @@ func (s *Balancer) ListenPacket(ctx context.Context, destination M.Socksaddr) (n
 	}
 
 	conn, err := outbound.ListenPacket(ctx, destination)
+	selected := outbound
 	if err == nil {
 		return s.interruptGroup.NewPacketConn(conn, interrupt.IsExternalConnectionFromContext(ctx)), nil
 	}
 	s.logger.ErrorContext(ctx, err)
-	if ctx.Err() == nil {
+	for ctx.Err() == nil {
 		s.monitor.InvalidateTest(outbound.Tag())
-		if next := s.retryOutbound(ctx, outbound, N.NetworkUDP); next != nil {
-			metadata.SetRealOutbound(next.Tag())
-			conn, err = next.ListenPacket(ctx, destination)
-			if err == nil {
-				return s.interruptGroup.NewPacketConn(conn, interrupt.IsExternalConnectionFromContext(ctx)), nil
-			}
-			if ctx.Err() == nil {
-				s.monitor.InvalidateTest(next.Tag())
-			}
+		next := s.retryOutbound(ctx, outbound, N.NetworkUDP)
+		if next == nil {
+			break
 		}
+		metadata.SetRealOutbound(next.Tag())
+		conn, err = next.ListenPacket(ctx, destination)
+		if err == nil {
+			s.acceptRetry(N.NetworkUDP, selected, next)
+			return s.interruptGroup.NewPacketConn(conn, interrupt.IsExternalConnectionFromContext(ctx)), nil
+		}
+		outbound = next
 	}
 	return nil, err
 }

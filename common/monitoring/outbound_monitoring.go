@@ -507,10 +507,13 @@ func (m *OutboundMonitoring) InvalidateTest(outboundTag string) error {
 	}
 	state.mu.Lock()
 	state.invalid = true
+	// A real connection failure need not wait for two scheduled probes.
+	state.failures = 2
 	state.ipVersion++
 	state.ipRefresh = true
 	state.mu.Unlock()
 
+	m.emitGroupEvent(state.groupTags)
 	m.enqueueTask(&testTask{
 		outboundTag: outboundTag,
 		cycleID:     atomic.LoadUint64(&m.cycleSeq),
@@ -913,6 +916,13 @@ func (m *OutboundMonitoring) applyResult(outcome testOutcome) *adapter.URLTestHi
 		state.enqueuedCycle = 0
 	}
 	state.invalid = outcome.err != nil
+	if outcome.err != nil || outcome.history.Delay == 0 || outcome.history.Delay >= TimeoutDelay {
+		if state.failures < 2 {
+			state.failures++
+		}
+	} else {
+		state.failures = 0
+	}
 	state.lastURL = outcome.url
 	if (outcome.history.Delay != state.history.Delay) || state.history.IpInfo == nil || (outcome.history.IpInfo != nil) {
 		m.cacheDirty.Store(true)
@@ -1146,6 +1156,7 @@ type outboundState struct {
 	ipRefresh      bool
 	ipVersion      uint64
 	from_cache     bool
+	failures       uint8 // Saturates at two; only live probe/dial failures count.
 
 	history adapter.URLTestHistory
 }
